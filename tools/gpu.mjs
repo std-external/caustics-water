@@ -1,0 +1,12 @@
+import { chromium } from 'playwright';
+import { pathToFileURL } from 'node:url';
+const PAGE = pathToFileURL(new URL('../index.html', import.meta.url).pathname).href;
+const browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--use-angle=metal','--ignore-gpu-blocklist'] });
+const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
+page.on('pageerror', e => console.log('[pageerror]', e));
+page.on('console', m => { if (m.type()==='error') console.log('[console]', m.text()); });
+await page.goto(`${PAGE}?capture=1&w=1280&h=720${process.argv[2]||''}`);
+await page.waitForFunction(() => window.__water && window.__water.ready);
+await page.evaluate(() => window.__water.reset());
+console.log(JSON.stringify(await page.evaluate(() => window.__water.benchGPU(40))));
+await browser.close();

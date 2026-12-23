@@ -1,0 +1,1089 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>焦散 · 波动方程水面 — WebGL2 实时复刻</title>
+<style>
+  html,body{margin:0;height:100%;background:#8a7f80;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+  #c{display:block;width:100vw;height:100vh;touch-action:none;cursor:crosshair}
+  #hud{position:fixed;left:14px;bottom:12px;color:#fffdf6;font-size:13px;line-height:1.55;text-shadow:0 1px 3px rgba(0,0,0,.5);pointer-events:none;user-select:none}
+  #hud b{font-weight:600;letter-spacing:.02em;font-size:14px}
+  #hud .dim{opacity:.78}
+  #bar{position:fixed;right:14px;bottom:12px;display:flex;gap:8px}
+  #bar button{appearance:none;border:1px solid rgba(255,255,255,.3);background:rgba(20,16,14,.4);color:#fffdf6;font-size:13px;padding:6px 12px;border-radius:8px;cursor:pointer;backdrop-filter:blur(6px)}
+  #bar button:hover{background:rgba(20,16,14,.62)}
+  #fps{position:fixed;right:14px;top:10px;color:#fffdf6;font-size:12px;opacity:.6;font-variant-numeric:tabular-nums;text-shadow:0 1px 2px rgba(0,0,0,.5)}
+  body.clean #hud,body.clean #bar,body.clean #fps{display:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"><b>焦散 + 波动方程 · WebGL2 实时</b><br><span class="dim">在水面拖动/点击 泼水与划水 &nbsp;·&nbsp; 空格 砸球 &nbsp;·&nbsp; 右键拖动 转视角 &nbsp;·&nbsp; 滚轮 缩放 &nbsp;·&nbsp; R 重置</span></div>
+<div id="bar"><button id="btnDemo">演示</button><button id="btnReset">重置</button></div>
+<div id="fps"></div>
+<script>
+'use strict';
+/* =========================================================================
+   焦散 + 波动方程水面 —— WebGL2 单文件实时复刻
+   参考：BV172F8zYELU（Unity 里 HanPWaterSystem：FluidBox 20×10×20，
+         512² 波动方程波场 + CausticRender 折射焦散）
+   · 水：SIM_N² GPU 波动方程（9 点各向同性拉普拉斯 / 速度 Verlet / 每帧 4 子步）
+   · 焦散：把折射光线落点网格叠加到 2048² 纹理（RGB 三个折射率 → 色散彩边）
+   · 水面：菲涅尔反射（解析盒子内壁/天空）+ 折射看池底焦散 + 太阳高光 + 球影
+   ========================================================================= */
+const QS = new URLSearchParams(location.search);
+const CAPTURE = QS.has('capture');
+if (QS.has('clean') || CAPTURE) document.body.classList.add('clean');
+
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', {alpha:false, antialias:false, depth:true, stencil:false,
+  powerPreference:'high-performance', preserveDrawingBuffer:CAPTURE});
+if (!gl) { document.body.innerHTML = '<p style="color:#fff;padding:2em">需要支持 WebGL2 的浏览器</p>'; throw new Error('no webgl2'); }
+gl.getExtension('EXT_color_buffer_float');
+gl.getExtension('EXT_color_buffer_half_float');
+
+/* ---------------- constants ---------------- */
+const HALF = 10.0;            // 水面 [-HALF, HALF]²   (20×20)
+const SIM_N = 768;            // 波动方程网格
+const CAU_TEX = 2048;         // 焦散纹理
+const CAU_N = 1024;           // 焦散投射网格（每边格数）
+const MESH_N = 448;           // 水面渲染网格
+const FLOOR_Y = -1.70;
+const WATER_Y = 0.0;          // 水面静止高度
+const SIDE_Y = -1.9;          // 箱体外壁底端（水体底之外）
+const TOP_Y = 1.05;           // 箱壁高过水面 → 四壁内面可见
+const WALL_T = 0.07;          // 箱壁厚度（顶面很窄）
+const SUB = 6;                // 每帧子步
+const C2 = QS.has('c2') ? parseFloat(QS.get('c2')) : 0.70;              // (c·dt/dx)²   稳定上限 ≈ 0.85
+const DAMP_G = QS.has('damp') ? +QS.get('damp') : 0.115;          // 速度阻尼 /s
+const DT_FRAME = 1/60;
+const DT_SUB = DT_FRAME / SUB;
+const SIM_TEXEL = 1 / SIM_N;
+
+/* ---------------- GL helpers ---------------- */
+function compile(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { const log = gl.getShaderInfoLog(s); console.error(log, src); throw new Error(log); }
+  return s;
+}
+function program(vs, fs) {
+  const p = gl.createProgram(); gl.attachShader(p, compile(gl.VERTEX_SHADER, vs)); gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { const log = gl.getProgramInfoLog(p); console.error(log); throw new Error(log); }
+  const U = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); const name = info.name.replace(/\[0\]$/, ''); U[name] = gl.getUniformLocation(p, name); }
+  return {p, U};
+}
+function tex2d(w, h, internal, format, type, filter) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, type, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function fboFor(tex) {
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+  if (st !== gl.FRAMEBUFFER_COMPLETE) throw new Error('FBO incomplete ' + st);
+  return f;
+}
+
+/* ---------------- shaders ---------------- */
+const VS_FULL = `#version 300 es
+out vec2 vUv;
+void main(){
+  vec2 p = vec2(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0);
+  vUv = p*0.5 + 0.5;
+  gl_Position = vec4(p, 0.0, 1.0);
+}`;
+
+const FS_SIM = `#version 300 es
+precision highp float;
+uniform sampler2D uState;
+uniform vec2  uTexel;
+uniform float uC2, uDamp, uDt, uHalf, uGain;
+uniform vec4  uImp0, uImp1, uImp2, uImp3;   // worldX, worldZ, sigma, amp
+in vec2 vUv;
+out vec4 o;
+float imp(vec2 w, vec4 I){ if (I.w == 0.0) return 0.0; vec2 d = w - I.xy; return I.w * exp(-dot(d,d)/(I.z*I.z)); }
+void main(){
+  vec4 s = texture(uState, vUv);
+  float h = s.x, v = s.y;
+  float hl = texture(uState, vUv - vec2(uTexel.x,0.)).x;
+  float hr = texture(uState, vUv + vec2(uTexel.x,0.)).x;
+  float hd = texture(uState, vUv - vec2(0.,uTexel.y)).x;
+  float hu = texture(uState, vUv + vec2(0.,uTexel.y)).x;
+  float hdl = texture(uState, vUv - uTexel).x;
+  float hdr = texture(uState, vUv + vec2(uTexel.x,-uTexel.y)).x;
+  float hul = texture(uState, vUv + vec2(-uTexel.x,uTexel.y)).x;
+  float hur = texture(uState, vUv + uTexel).x;
+  float lap = (4.0*(hl+hr+hd+hu) + (hdl+hdr+hul+hur) - 20.0*h) / 6.0;
+  v += lap * uC2;
+  v *= uDamp;
+  vec2 w = (vUv*2.0 - 1.0) * uHalf;
+  h += v;
+  // 位移冲量：把「想要的表面位移」以高斯包直接加在高度上（初值问题 → 分裂成两列行波）
+  h += (imp(w, uImp0) + imp(w, uImp1) + imp(w, uImp2) + imp(w, uImp3)) * uGain;
+  h = clamp(h, -1.4, 1.4);
+  o = vec4(h, v, 0.0, 1.0);
+}`;
+
+const VS_CAUSTIC = `#version 300 es
+precision highp float;
+uniform sampler2D uState;
+uniform float uCM, uHalf, uFloorY, uIor, uClamp;
+uniform vec3  uLight;
+void main(){
+  int id = gl_VertexID;
+  int cell = id / 6, corner = id % 6;
+  int cm = int(uCM) - 1;
+  ivec2 ij = ivec2(cell % cm, cell / cm);
+  ivec2 o;
+  if (corner == 0) o = ivec2(0,0);
+  else if (corner == 1) o = ivec2(1,0);
+  else if (corner == 2) o = ivec2(0,1);
+  else if (corner == 3) o = ivec2(1,0);
+  else if (corner == 4) o = ivec2(1,1);
+  else o = ivec2(0,1);
+  ivec2 g = ij + o;
+  vec2 uv = vec2(g) / float(cm);
+  vec2 w = (uv*2.0 - 1.0) * uHalf;
+  float st = 2.0 / float(cm);
+  float h  = texture(uState, uv).x;
+  float hl = texture(uState, uv - vec2(st, 0.0)).x;
+  float hr = texture(uState, uv + vec2(st, 0.0)).x;
+  float hd = texture(uState, uv - vec2(0.0, st)).x;
+  float hu = texture(uState, uv + vec2(0.0, st)).x;
+  float w2 = 2.0 * st * 2.0 * uHalf;
+  vec3 n = normalize(vec3(-(hr - hl)/w2, 1.0, -(hu - hd)/w2));
+  vec3 P = vec3(w.x, clamp(h, uFloorY + 0.05, 1.4), w.y);
+  vec3 r = refract(-uLight, n, 1.0/uIor);
+  if (r.y > -0.08) { r.y = -0.08; r = normalize(r); }
+  float t = (uFloorY - P.y) / r.y;
+  vec2 Q = P.xz + r.xz * t;
+  gl_Position = vec4(Q.x/uClamp, Q.y/uClamp, 0.0, 1.0);
+}`;
+
+const FS_CAUSTIC = `#version 300 es
+precision highp float;
+out vec4 o;
+void main(){ o = vec4(1.0); }`;
+
+const VS_WATER = `#version 300 es
+precision highp float;
+uniform sampler2D uState;
+uniform mat4 uViewProj;
+uniform float uMeshN, uHalf;
+out vec3 vWorld;
+out vec2 vUv;
+void main(){
+  int id = gl_VertexID;
+  int cell = id / 6, corner = id % 6;
+  int cm = int(uMeshN) - 1;
+  ivec2 ij = ivec2(cell % cm, cell / cm);
+  ivec2 o;
+  if (corner == 0) o = ivec2(0,0);
+  else if (corner == 1) o = ivec2(1,0);
+  else if (corner == 2) o = ivec2(0,1);
+  else if (corner == 3) o = ivec2(1,0);
+  else if (corner == 4) o = ivec2(1,1);
+  else o = ivec2(0,1);
+  ivec2 g = ij + o;
+  vec2 uv = vec2(g) / float(cm);
+  vec2 w = (uv*2.0 - 1.0) * uHalf;
+  float h = texture(uState, uv).x;
+  vWorld = vec3(w.x, h, w.y);
+  vUv = uv;
+  gl_Position = uViewProj * vec4(vWorld, 1.0);
+}`;
+
+const FS_WATER = `#version 300 es
+precision highp float;
+uniform sampler2D uState, uCaustic;
+uniform vec3  uCam, uLight, uSun;
+uniform float uFloorY, uHalf, uRimY, uTime, uSimN, uCausGain, uAbsorb, uBump, uSpecK;
+uniform vec4  uSphere;      // xyz center, w R
+in vec3 vWorld;
+in vec2 vUv;
+out vec4 o;
+
+const vec3 FLOOR_ALB = vec3(0.50, 0.66, 0.52);
+const vec3 AMB       = vec3(0.075, 0.150, 0.130);
+const vec3 SUNL      = vec3(0.86, 0.86, 0.82);
+const vec3 ABSORB    = vec3(0.25, 0.060, 0.120);
+
+float sphereShadow(vec3 P, vec3 L){
+  vec3 oc = P - uSphere.xyz;
+  float t = dot(oc, L);
+  if (t <= 0.0) return 1.0;
+  float d = length(oc - L*t);
+  return smoothstep(uSphere.w*0.86, uSphere.w*1.08, d);
+}
+vec3 skyColor(vec3 d){
+  float y = clamp(d.y, -0.3, 1.0);
+  return mix(vec3(0.30, 0.26, 0.27), vec3(0.42, 0.38, 0.39), smoothstep(0.0, 0.7, y));
+}
+// 池内壁：越往下越深（透过去看水体的颜色），顶部一圈受光偏亮
+vec3 wallColor(vec3 p){
+  float t = clamp((p.y - uFloorY) / (uRimY - uFloorY), 0.0, 1.0);
+  vec3 deep = vec3(0.018, 0.085, 0.075);
+  vec3 mid  = vec3(0.055, 0.200, 0.165);
+  vec3 c = mix(deep, mid, smoothstep(0.0, 0.85, t));
+  c *= 0.72 + 0.55 * t;
+  return c;
+}
+vec3 envColor(vec3 P, vec3 R){
+  float tTop = R.y > 1e-5 ? (uRimY - P.y)/R.y : 1e9;
+  float tWall = 1e9; vec3 hp = vec3(0.0);
+  if (abs(R.x) > 1e-5) { float t = ((R.x > 0.0 ? uHalf : -uHalf) - P.x)/R.x; if (t > 0.0 && t < tWall) { tWall = t; hp = P + R*t; } }
+  if (abs(R.z) > 1e-5) { float t = ((R.z > 0.0 ? uHalf : -uHalf) - P.z)/R.z; if (t > 0.0 && t < tWall) { tWall = t; hp = P + R*t; } }
+  if (tTop < tWall) return skyColor(R);
+  return wallColor(hp);
+}
+vec3 enc(vec3 c){ c = max(c, 0.0); return pow(c, vec3(1.0/2.2)); }
+
+void main(){
+  float d = 1.35 / uSimN;
+  float hc = texture(uState, vUv).x;
+  float hr = texture(uState, vUv + vec2(d,0.)).x;
+  float hl = texture(uState, vUv - vec2(d,0.)).x;
+  float hu = texture(uState, vUv + vec2(0.,d)).x;
+  float hd = texture(uState, vUv - vec2(0.,d)).x;
+  float dx2 = 2.0 * d * 2.0 * uHalf;
+  vec3 N = normalize(vec3(-(hr-hl)/dx2 * uBump, 1.0, -(hu-hd)/dx2 * uBump));
+  vec3 P = vec3(vWorld.x, hc, vWorld.z);
+  vec3 V = normalize(uCam - P);
+  float ndv = max(dot(N, V), 0.0);
+  float F = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+
+  // ---- 反射 ----
+  vec3 R = reflect(-V, N);
+  if (R.y < 0.0) R = normalize(vec3(R.x, -R.y, R.z));
+  vec3 refl = envColor(P, R);
+  { // 球的倒影
+    vec3 oc = P - uSphere.xyz;
+    float b = dot(oc, R);
+    float c = dot(oc, oc) - uSphere.w*uSphere.w;
+    float disc = b*b - c;
+    if (disc > 0.0) {
+      float t = -b - sqrt(disc);
+      if (t > 0.0) {
+        vec3 n = normalize(oc + R*t);
+        float nl = max(dot(n, uLight), 0.0);
+        refl = vec3(0.86, 0.88, 0.86) * (0.22 + 0.78*nl) + vec3(0.08) * pow(nl, 20.0);
+      }
+    }
+  }
+
+  // ---- 折射到池底看焦散 ----
+  vec3 T = refract(-V, N, 1.0/1.333);
+  if (T.y > -0.02) T = normalize(vec3(T.x, -0.02, T.z));
+  float tt = (uFloorY - P.y)/T.y;
+  vec3 Q = P + T*tt;
+  vec3 under; float outside_mask = 0.0;
+  vec2 cuv = Q.xz/(2.0*uHalf) + 0.5;
+  if (all(greaterThanEqual(cuv, vec2(0.0))) && all(lessThanEqual(cuv, vec2(1.0)))) {
+    vec3 caus = texture(uCaustic, cuv).rgb * uCausGain;
+    // 软饱和：单层焦散（≈1）保持线性，多层叠加压到 1.6 以内，避免"过曝成白"
+    caus = 1.6 * (1.0 - exp(-caus * 0.80));
+    float sh = sphereShadow(Q, uLight);
+    float wd = min(uHalf - abs(Q.x), uHalf - abs(Q.z));
+    float edgeAO = 0.72 + 0.28 * smoothstep(0.0, 1.2, wd);
+    vec3 light = AMB * edgeAO + SUNL * caus * sh * vec3(0.90, 0.885, 0.83);
+    under = FLOOR_ALB * light * exp(-ABSORB * tt);
+  } else {
+    // 折射光打到池壁：按落点高度取壁色
+    float t2 = 1e9;
+    if (abs(T.x) > 1e-5) { float t = ((T.x > 0.0 ? uHalf : -uHalf) - P.x)/T.x; if (t > 0.0) t2 = min(t2, t); }
+    if (abs(T.z) > 1e-5) { float t = ((T.z > 0.0 ? uHalf : -uHalf) - P.z)/T.z; if (t > 0.0) t2 = min(t2, t); }
+    vec3 hp = P + T * t2;
+    under = wallColor(hp) * exp(-ABSORB * t2) + vec3(0.03,0.06,0.05);
+    outside_mask = 1.0;
+  }
+
+  // 近亮远深：把「平水」归一化后按相机距离重着色（近=浅薄荷，远=饱和青绿）
+  vec3 flatUnder = FLOOR_ALB * (AMB + SUNL) * exp(-ABSORB * tt);
+  vec3 shade = under / max(flatUnder, vec3(1e-4));
+  float dist = length(uCam - P);
+  float gt = smoothstep(24.0, 40.0, dist);
+  vec3 baseC = mix(vec3(0.58, 0.84, 0.62), vec3(0.070, 0.47, 0.275), gt);
+  if (outside_mask > 0.5) baseC = under; else under = baseC * shade;
+  vec3 col = under * (1.0 - F) + refl * F;
+  // 太阳高光
+  vec3 H = normalize(V + uLight);
+  float nh = max(dot(N, H), 0.0);
+  col += uSun * (pow(nh, 900.0) * uSpecK * 2.2 + pow(nh, 90.0) * 0.035) * sphereShadow(P, uLight);
+  // 池沿附近的水面高光（贴壁一亮）
+  float edge = max(abs(vWorld.x), abs(vWorld.z));
+  col += vec3(0.06, 0.20, 0.18) * smoothstep(uHalf - 0.45, uHalf, edge) * 0.7;
+  o = vec4(enc(col), 1.0);
+}`;
+
+const VS_SOLID = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+uniform mat4 uViewProj, uModel;
+out vec3 vWorld, vN;
+void main(){
+  vec4 wp = uModel * vec4(aPos, 1.0);
+  vWorld = wp.xyz;
+  vN = mat3(uModel) * aNormal;
+  gl_Position = uViewProj * wp;
+}`;
+
+const FS_SOLID = `#version 300 es
+precision highp float;
+uniform vec3 uCam, uLight, uAlbedo;
+uniform float uKind, uFloorY, uSideY, uTopY, uWaterY;
+in vec3 vWorld, vN;
+out vec4 o;
+vec3 enc(vec3 c){ c = max(c, 0.0); return pow(c, vec3(1.0/2.2)); }
+void main(){
+  vec3 N = normalize(vN);
+  vec3 V = normalize(uCam - vWorld);
+  vec3 col;
+  if (uKind < 0.5) {
+    // 箱内壁：水面以上是暗青壁，水面以下透过水看更沉
+    float hgt = vWorld.y - uWaterY;
+    float side = abs(N.x) > abs(N.z) ? 1.0 : 0.0;   // 左右壁
+    vec3 lite = vec3(0.040, 0.215, 0.165);
+    vec3 dark = vec3(0.020, 0.145, 0.118);
+    if (hgt > 0.0) {
+      float t = clamp(hgt / max(uTopY - uWaterY, 1e-3), 0.0, 1.0);
+      col = mix(lite, dark, smoothstep(0.0, 1.0, t));
+      col *= side > 0.5 ? 0.85 : 1.0;
+    } else {
+      float t = clamp(-hgt / (uWaterY - uFloorY), 0.0, 1.0);
+      col = mix(vec3(0.060, 0.235, 0.175), vec3(0.010, 0.060, 0.045), smoothstep(0.0, 0.85, t));
+    }
+  } else if (uKind < 1.5) {
+    // 箱沿顶面（窄条，暗青）
+    float n = max(dot(N, uLight), 0.0);
+    col = vec3(0.055, 0.22, 0.165) * (0.75 + 0.3 * n);
+  } else if (uKind < 2.5) {
+    // 箱外壁
+    float t = clamp((vWorld.y - uSideY) / (uTopY - uSideY), 0.0, 1.0);
+    col = mix(vec3(0.012, 0.115, 0.075), vec3(0.050, 0.215, 0.165), smoothstep(0.0, 0.85, t));
+    } else {
+    // 球
+    float wrap = max(dot(N, uLight) * 0.5 + 0.5, 0.0);
+    vec3 amb = mix(vec3(0.30, 0.27, 0.28), vec3(0.52, 0.49, 0.49), N.y*0.5 + 0.5);
+    col = vec3(0.97, 0.96, 0.93) * (amb * 0.8 + vec3(0.74, 0.72, 0.67) * pow(wrap, 1.5));
+    float h = max(dot(N, normalize(V + uLight)), 0.0);
+    col += vec3(0.05) * pow(h, 40.0);
+  }
+  o = vec4(enc(col), 1.0);
+}`;
+
+const FS_BG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 o;
+void main(){
+  vec3 top = vec3(0.615, 0.565, 0.575);
+  vec3 bot = vec3(0.545, 0.495, 0.50);
+  vec3 c = mix(bot, top, smoothstep(0.0, 1.0, vUv.y));
+  vec2 q = vUv - 0.5;
+  c *= 1.0 - 0.22 * dot(q, q);
+  o = vec4(c, 1.0);
+}`;
+
+const FS_DBG = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+uniform int uMode;
+in vec2 vUv;
+out vec4 o;
+void main(){
+  vec4 t = texture(uTex, vUv);
+  if (uMode == 0) { o = vec4(pow(max(t.rgb * 0.35, 0.0), vec3(1.0/2.2)), 1.0); }
+  else if (uMode == 1) { float v = clamp(0.5 + t.x * 1.5, 0.0, 1.0); o = vec4(v, v, v, 1.0); }
+  else { float v = clamp(0.5 + t.y * 3.0, 0.0, 1.0); o = vec4(v, v, v, 1.0); }
+}`;
+
+const FS_H64 = `#version 300 es
+precision highp float;
+uniform sampler2D uState;
+uniform float uSimN;
+out vec4 o;
+void main(){
+  // 每个 texel 平均 12x12 个仿真格
+  ivec2 base = ivec2(gl_FragCoord.xy) * 12;
+  float s = 0.0, vmax = 0.0;
+  for (int j = 0; j < 12; j++) for (int i = 0; i < 12; i++) {
+    vec2 uv = (vec2(base + ivec2(i, j)) + 0.5) / uSimN;
+    vec2 t = texture(uState, uv).xy;
+    s += t.x; vmax = max(vmax, abs(t.y));
+  }
+  o = vec4(s / 144.0, vmax, 0.0, 1.0);
+}`;
+
+const FS_H1 = `#version 300 es
+precision highp float;
+uniform sampler2D uH64;
+out vec4 o;
+void main(){
+  float s = 0.0, vm = 0.0;
+  for (int j = 0; j < 64; j++) for (int i = 0; i < 64; i++) {
+    vec2 t = texelFetch(uH64, ivec2(i, j), 0).xy;
+    s += t.x; vm = max(vm, t.y);
+  }
+  o = vec4(s / 4096.0, vm, 0.0, 1.0);
+}`;
+
+const P_SIM = program(VS_FULL, FS_SIM);
+const P_H64 = program(VS_FULL, FS_H64);
+const P_H1 = program(VS_FULL, FS_H1);
+const P_DBG = program(VS_FULL, FS_DBG);
+const P_CAU = program(VS_CAUSTIC, FS_CAUSTIC);
+const P_WATER = program(VS_WATER, FS_WATER);
+const P_SOLID = program(VS_SOLID, FS_SOLID);
+const P_BG = program(VS_FULL, FS_BG);
+
+/* ---------------- render targets ---------------- */
+const simTex = [], simFbo = [];
+for (let i = 0; i < 2; i++) {
+  const t = tex2d(SIM_N, SIM_N, gl.RGBA32F, gl.RGBA, gl.FLOAT, gl.NEAREST);
+  simTex.push(t); simFbo.push(fboFor(t));
+}
+const cauTex = tex2d(CAU_TEX, CAU_TEX, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR);
+const cauFbo = fboFor(cauTex);
+const H64 = 64;
+const hMapTex = tex2d(H64, H64, gl.RGBA32F, gl.RGBA, gl.FLOAT, gl.NEAREST);
+const hMapFbo = fboFor(hMapTex);
+const hMeanTex = tex2d(1, 1, gl.RGBA32F, gl.RGBA, gl.FLOAT, gl.NEAREST);
+const hMeanFbo = fboFor(hMeanTex);
+const hMeanBuf = new Float32Array(4);
+gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+/* ---------------- geometry ---------------- */
+const solidQuads = [];
+function quad(a, b, c, d, n, kind) {
+  solidQuads.push({pos: [...a, ...b, ...c, ...a, ...c, ...d], n, kind});
+}
+const X0 = -HALF, X1 = HALF, Z0 = -HALF, Z1 = HALF;
+const OX0 = -HALF - WALL_T, OX1 = HALF + WALL_T, OZ0 = -HALF - WALL_T, OZ1 = HALF + WALL_T;
+// 1) 箱内壁（水线以下 = 水体侧面；水面以上 = 箱壁内面），法线朝内
+quad([X0, FLOOR_Y, Z1], [X1, FLOOR_Y, Z1], [X1, TOP_Y, Z1], [X0, TOP_Y, Z1], [0, 0, -1], 0); // 远壁 (+Z)
+quad([X1, FLOOR_Y, Z0], [X0, FLOOR_Y, Z0], [X0, TOP_Y, Z0], [X1, TOP_Y, Z0], [0, 0, 1], 0);   // 近壁 (-Z)
+quad([X1, FLOOR_Y, Z1], [X1, FLOOR_Y, Z0], [X1, TOP_Y, Z0], [X1, TOP_Y, Z1], [-1, 0, 0], 0); // 右壁 (+X)
+quad([X0, FLOOR_Y, Z0], [X0, FLOOR_Y, Z1], [X0, TOP_Y, Z1], [X0, TOP_Y, Z0], [1, 0, 0], 0);  // 左壁 (-X)
+// 2) 箱沿顶面（四条）
+quad([OX0, TOP_Y, OZ0], [OX1, TOP_Y, OZ0], [X1, TOP_Y, Z0], [X0, TOP_Y, Z0], [0, 1, 0], 1);
+quad([X0, TOP_Y, Z1], [X1, TOP_Y, Z1], [OX1, TOP_Y, OZ1], [OX0, TOP_Y, OZ1], [0, 1, 0], 1);
+quad([OX0, TOP_Y, Z1], [X0, TOP_Y, Z1], [X0, TOP_Y, Z0], [OX0, TOP_Y, Z0], [0, 1, 0], 1);
+quad([X1, TOP_Y, Z0], [X1, TOP_Y, Z1], [OX1, TOP_Y, Z1], [OX1, TOP_Y, Z0], [0, 1, 0], 1);
+// 3) 箱外壁
+quad([OX1, SIDE_Y, OZ1], [OX0, SIDE_Y, OZ1], [OX0, TOP_Y, OZ1], [OX1, TOP_Y, OZ1], [0, 0, 1], 2);
+quad([OX0, SIDE_Y, OZ0], [OX1, SIDE_Y, OZ0], [OX1, TOP_Y, OZ0], [OX0, TOP_Y, OZ0], [0, 0, -1], 2);
+quad([OX1, SIDE_Y, OZ0], [OX1, SIDE_Y, OZ1], [OX1, TOP_Y, OZ1], [OX1, TOP_Y, OZ0], [1, 0, 0], 2);
+quad([OX0, SIDE_Y, OZ1], [OX0, SIDE_Y, OZ0], [OX0, TOP_Y, OZ0], [OX0, TOP_Y, OZ1], [-1, 0, 0], 2);
+
+function sphereMesh(radius, lat, lon) {
+  const pos = [], nrm = [], idx = [];
+  for (let i = 0; i <= lat; i++) {
+    const th = Math.PI * i / lat, st = Math.sin(th), ct = Math.cos(th);
+    for (let j = 0; j <= lon; j++) {
+      const ph = 2 * Math.PI * j / lon;
+      const x = st * Math.cos(ph), y = ct, z = st * Math.sin(ph);
+      pos.push(x * radius, y * radius, z * radius); nrm.push(x, y, z);
+    }
+  }
+  for (let i = 0; i < lat; i++) for (let j = 0; j < lon; j++) {
+    const a = i * (lon + 1) + j, b = a + lon + 1;
+    idx.push(a, b, a + 1, a + 1, b, b + 1);
+  }
+  return {pos: new Float32Array(pos), nrm: new Float32Array(nrm), idx: new Uint16Array(idx)};
+}
+const sphere = sphereMesh(1, 30, 48);
+
+const solidBatches = solidQuads.map(q => {
+  const inter = new Float32Array(36);
+  for (let i = 0; i < 6; i++) {
+    let L = Math.hypot(...q.n) || 1;
+    inter[i*6+0] = q.pos[i*3]; inter[i*6+1] = q.pos[i*3+1]; inter[i*6+2] = q.pos[i*3+2];
+    inter[i*6+3] = q.n[0]/L; inter[i*6+4] = q.n[1]/L; inter[i*6+5] = q.n[2]/L;
+  }
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, inter, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+  return {vao, count: 6, kind: q.kind};
+});
+const spVao = gl.createVertexArray(); gl.bindVertexArray(spVao);
+{
+  const pb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, pb); gl.bufferData(gl.ARRAY_BUFFER, sphere.pos, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  const nb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, nb); gl.bufferData(gl.ARRAY_BUFFER, sphere.nrm, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+  const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, sphere.idx, gl.STATIC_DRAW);
+}
+gl.bindVertexArray(null);
+const vaoGrid = gl.createVertexArray();
+
+/* ---------------- math ---------------- */
+function perspective(fovy, aspect, near, far) {
+  const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+  return new Float32Array([f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1, 0,0,2*far*near*nf,0]);
+}
+function lookAt(eye, target, up) {
+  const zx = eye[0]-target[0], zy = eye[1]-target[1], zz = eye[2]-target[2];
+  let l = Math.hypot(zx,zy,zz); const z = [zx/l, zy/l, zz/l];
+  const x = [up[1]*z[2]-up[2]*z[1], up[2]*z[0]-up[0]*z[2], up[0]*z[1]-up[1]*z[0]];
+  l = Math.hypot(x[0],x[1],x[2]); x[0]/=l; x[1]/=l; x[2]/=l;
+  const y = [z[1]*x[2]-z[2]*x[1], z[2]*x[0]-z[0]*x[2], z[0]*x[1]-z[1]*x[0]];
+  return new Float32Array([
+    x[0], y[0], z[0], 0,
+    x[1], y[1], z[1], 0,
+    x[2], y[2], z[2], 0,
+    -(x[0]*eye[0]+x[1]*eye[1]+x[2]*eye[2]), -(y[0]*eye[0]+y[1]*eye[1]+y[2]*eye[2]), -(z[0]*eye[0]+z[1]*eye[1]+z[2]*eye[2]), 1]);
+}
+function mul(a, b) {
+  const o = new Float32Array(16);
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) {
+    let s = 0; for (let k = 0; k < 4; k++) s += a[k*4+r] * b[c*4+k]; o[c*4+r] = s;
+  }
+  return o;
+}
+function invert(m) {
+  const inv = new Float32Array(16);
+  inv[0]=m[5]*m[10]*m[15]-m[5]*m[11]*m[14]-m[9]*m[6]*m[15]+m[9]*m[7]*m[14]+m[13]*m[6]*m[11]-m[13]*m[7]*m[10];
+  inv[4]=-m[4]*m[10]*m[15]+m[4]*m[11]*m[14]+m[8]*m[6]*m[15]-m[8]*m[7]*m[14]-m[12]*m[6]*m[11]+m[12]*m[7]*m[10];
+  inv[8]=m[4]*m[9]*m[15]-m[4]*m[11]*m[13]-m[8]*m[5]*m[15]+m[8]*m[7]*m[13]+m[12]*m[5]*m[11]-m[12]*m[7]*m[9];
+  inv[12]=-m[4]*m[9]*m[14]+m[4]*m[10]*m[13]+m[8]*m[5]*m[14]-m[8]*m[6]*m[13]-m[12]*m[5]*m[10]+m[12]*m[6]*m[9];
+  inv[1]=-m[1]*m[10]*m[15]+m[1]*m[11]*m[14]+m[9]*m[2]*m[15]-m[9]*m[3]*m[14]-m[13]*m[2]*m[11]+m[13]*m[3]*m[10];
+  inv[5]=m[0]*m[10]*m[15]-m[0]*m[11]*m[14]-m[8]*m[2]*m[15]+m[8]*m[3]*m[14]+m[12]*m[2]*m[11]-m[12]*m[3]*m[10];
+  inv[9]=-m[0]*m[9]*m[15]+m[0]*m[11]*m[13]+m[8]*m[1]*m[15]-m[8]*m[3]*m[13]-m[12]*m[1]*m[11]+m[12]*m[3]*m[9];
+  inv[13]=m[0]*m[9]*m[14]-m[0]*m[10]*m[13]-m[8]*m[1]*m[14]+m[8]*m[2]*m[13]+m[12]*m[1]*m[10]-m[12]*m[2]*m[9];
+  inv[2]=m[1]*m[6]*m[15]-m[1]*m[7]*m[14]-m[5]*m[2]*m[15]+m[5]*m[3]*m[14]+m[13]*m[2]*m[7]-m[13]*m[3]*m[6];
+  inv[6]=-m[0]*m[6]*m[15]+m[0]*m[7]*m[14]+m[4]*m[2]*m[15]-m[4]*m[3]*m[14]-m[12]*m[2]*m[7]+m[12]*m[3]*m[6];
+  inv[10]=m[0]*m[5]*m[15]-m[0]*m[7]*m[13]-m[4]*m[1]*m[15]+m[4]*m[3]*m[13]+m[12]*m[1]*m[7]-m[12]*m[3]*m[5];
+  inv[14]=-m[0]*m[5]*m[14]+m[0]*m[6]*m[13]+m[4]*m[1]*m[14]-m[4]*m[2]*m[13]-m[12]*m[1]*m[6]+m[12]*m[2]*m[5];
+  inv[3]=-m[1]*m[6]*m[11]+m[1]*m[7]*m[10]+m[5]*m[2]*m[11]-m[5]*m[3]*m[10]-m[9]*m[2]*m[7]+m[9]*m[3]*m[6];
+  inv[7]=m[0]*m[6]*m[11]-m[0]*m[7]*m[10]-m[4]*m[2]*m[11]+m[4]*m[3]*m[10]+m[8]*m[2]*m[7]-m[8]*m[3]*m[6];
+  inv[11]=-m[0]*m[5]*m[11]+m[0]*m[7]*m[9]+m[4]*m[1]*m[11]-m[4]*m[3]*m[9]-m[8]*m[1]*m[7]+m[8]*m[3]*m[5];
+  inv[15]=m[0]*m[5]*m[10]-m[0]*m[6]*m[9]-m[4]*m[1]*m[10]+m[4]*m[2]*m[9]+m[8]*m[1]*m[6]-m[8]*m[2]*m[5];
+  let det = m[0]*inv[0]+m[1]*inv[4]+m[2]*inv[8]+m[3]*inv[12];
+  det = 1.0 / det; for (let i = 0; i < 16; i++) inv[i] *= det; return inv;
+}
+
+/* ---------------- scene state ---------------- */
+const scene = {
+  yaw: 0.0, pitch: 0.63, dist: 31.5, target: [0.0, 0.17, 0.0], fov: 30.2 * Math.PI / 180,
+  sun: null, cam: [0, 0, 0], viewProj: null, invViewProj: null,
+};
+{ const L = [-0.52, 0.92, -0.30]; const l = Math.hypot(...L); scene.sun = L.map(v => v / l); }
+const sunCol = [1.0, 0.97, 0.92];
+
+let SPHERE_R = 1.15;
+if (QS.has('nos')) SPHERE_R = 0.0;
+const sphereState = { x: -5.4, z: 0.6, y: 0.45, vy: 0 };
+const FLOAT_DRAFT = 0.46;   // 球心沉入水面的深度（× R）
+
+let cur = 0, simTime = 0, ringH = 0, readbackOk = true;
+let frameImps = [];
+
+const TUNE = { causGain: 1.0, absorb: 0.10, bump: 1.0, specK: 1.0 };
+{
+  if (QS.get('cg')) TUNE.causGain = parseFloat(QS.get('cg'));
+  if (QS.get('bump')) TUNE.bump = parseFloat(QS.get('bump'));
+  if (QS.get('specK')) TUNE.specK = parseFloat(QS.get('specK'));
+  if (QS.get('ab')) TUNE.absorb = parseFloat(QS.get('ab'));
+  if (QS.get('cam')) { const a = QS.get('cam').split(',').map(Number); scene.yaw=a[0]; scene.pitch=a[1]; scene.dist=a[2]; if(a.length>=6){scene.target=[a[3],a[4],a[5]];} }
+  if (QS.get('sun')) { const a = QS.get('sun').split(',').map(Number); const l = Math.hypot(...a); scene.sun = a.map(v=>v/l); }
+}
+
+function clearSim() {
+  for (let i = 0; i < 2; i++) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, simFbo[i]);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  cur = 0; simTime = 0;
+}
+function addImpulse(x, z, sigma, amp) {
+  if (x < -HALF || x > HALF || z < -HALF || z > HALF) return;
+  if (frameImps.length < 4) frameImps.push({x, z, sigma, amp});
+  else {
+    let bi = 0, bd = 1e9;
+    for (let i = 0; i < 4; i++) { const d = (frameImps[i].x-x)**2 + (frameImps[i].z-z)**2; if (d < bd) { bd = d; bi = i; } }
+    if (frameImps[bi].amp < amp) { frameImps[bi].x = x; frameImps[bi].z = z; frameImps[bi].amp = amp; }
+  }
+}
+
+/* ---------------- simulation step ---------------- */
+const zero4 = new Float32Array(4);
+function simStep() {
+  gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
+  gl.viewport(0, 0, SIM_N, SIM_N);
+  gl.useProgram(P_SIM.p);
+  const U = P_SIM.U;
+  gl.uniform2f(U.uTexel, SIM_TEXEL, SIM_TEXEL);
+  gl.uniform1f(U.uC2, C2);
+  gl.uniform1f(U.uDt, DT_SUB);
+  gl.uniform1f(U.uHalf, HALF);
+  gl.uniform1f(U.uGain, 1.0);
+  const damp = Math.exp(-DAMP_G * DT_SUB);
+  gl.bindVertexArray(vaoGrid);
+  for (let s = 0; s < SUB; s++) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, simFbo[1 - cur]);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, simTex[cur]);
+    gl.uniform1i(U.uState, 0);
+    gl.uniform1f(U.uDamp, damp);
+    if (s === 0) {
+      for (let k = 0; k < 4; k++) {
+        const im = frameImps[k];
+        gl.uniform4f(U['uImp' + k], im ? im.x : 0, im ? im.z : 0, im ? im.sigma : 1, im ? im.amp : 0);
+      }
+    } else {
+      for (let k = 0; k < 4; k++) gl.uniform4f(U['uImp' + k], 0, 0, 1, 0);
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    cur = 1 - cur;
+  }
+  frameImps = [];
+}
+
+/* ---------------- 全场平均水位：64×64 摘要 → 1×1 → 双 PBO 异步回读（不阻塞管线） ---------------- */
+const HBUF_N = 2;
+const hPbos = [gl.createBuffer(), gl.createBuffer()];
+const hFences = [null, null];
+let hSlot = 0, lastMeanH = 0;
+const hBufTmp = new Float32Array(4);
+for (const pbo of hPbos) {
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+  gl.bufferData(gl.PIXEL_PACK_BUFFER, 16, gl.STREAM_READ);
+}
+gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+
+function reduceHeight() {
+  gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
+  gl.bindVertexArray(vaoGrid);
+  // pass 1: 768² → 64×64
+  gl.bindFramebuffer(gl.FRAMEBUFFER, hMapFbo);
+  gl.viewport(0, 0, H64, H64);
+  gl.useProgram(P_H64.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, simTex[cur]);
+  gl.uniform1i(P_H64.U.uState, 0);
+  gl.uniform1f(P_H64.U.uSimN, SIM_N);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  // pass 2: 64×64 → 1×1
+  gl.bindFramebuffer(gl.FRAMEBUFFER, hMeanFbo);
+  gl.viewport(0, 0, 1, 1);
+  gl.useProgram(P_H1.p);
+  gl.bindTexture(gl.TEXTURE_2D, hMapTex);
+  gl.uniform1i(P_H1.U.uH64, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // 先把两个槽里已完成的读回来
+  for (let i = 0; i < HBUF_N; i++) {
+    if (!hFences[i]) continue;
+    const st = gl.clientWaitSync(hFences[i], 0, 0);
+    if (st === gl.ALREADY_SIGNALED || st === gl.CONDITION_SATISFIED || st === gl.WAIT_FAILED) {
+      if (st !== gl.WAIT_FAILED) {
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, hPbos[i]);
+        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, hBufTmp);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        lastMeanH = hBufTmp[0];
+      }
+      gl.deleteSync(hFences[i]); hFences[i] = null;
+    }
+  }
+  // 挑一个空闲槽发起本帧的回读；都忙就跳过（水位晚一两帧完全没关系）
+  let slot = -1;
+  for (let i = 0; i < HBUF_N; i++) if (!hFences[i]) { slot = i; break; }
+  if (slot >= 0) {
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, hPbos[slot]);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, 0);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    hFences[slot] = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+  }
+  return lastMeanH;
+}
+
+/* ---------------- sphere physics ---------------- */
+// 球浮在水上：目标高度 = 远处平均水位 + R*(1-吃水)，弹簧阻尼；球相对水面的竖直运动往外发射环形波。
+let waterVy = 0, prevMeanH = 0, sphereSplashT = 0;
+function sphereStep(dt, meanH) {
+  waterVy = (meanH - prevMeanH) / Math.max(dt, 1e-4);
+  prevMeanH = meanH;
+  const target = meanH + SPHERE_R * (1 - FLOAT_DRAFT);
+  const k = 52, c = 4.2;
+  sphereState.vy += ((target - sphereState.y) * k - sphereState.vy * c) * dt;
+  sphereState.y += sphereState.vy * dt;
+  if (sphereState.y < FLOOR_Y + SPHERE_R + 0.05) { sphereState.y = FLOOR_Y + SPHERE_R + 0.05; sphereState.vy = Math.abs(sphereState.vy) * 0.25; }
+  // 相对水的竖直速度 → 接触线一圈的环形冲量（球动就出波）
+  const rel = sphereState.vy - waterVy;
+  sphereSplashT -= dt;
+  if (Math.abs(rel) > 0.08 && sphereSplashT <= 0) {
+    sphereSplashT = 0.03;
+    const amp = Math.max(-0.035, Math.min(0.035, -rel * 0.006));
+    const rr = SPHERE_R * 1.08;
+    for (let i = 0; i < 4; i++) {
+      const a = i * Math.PI / 2 + 0.4 + simTime * 1.3;
+      addImpulse(sphereState.x + Math.cos(a) * rr, sphereState.z + Math.sin(a) * rr, 0.30, amp);
+    }
+  }
+}
+
+/* ---------------- camera ---------------- */
+function updateCamera() {
+  const {yaw, pitch, dist, target} = scene;
+  const cx = target[0] + dist * Math.cos(pitch) * Math.sin(yaw);
+  const cy = target[1] + dist * Math.sin(pitch);
+  const cz = target[2] + dist * Math.cos(pitch) * Math.cos(yaw);
+  scene.cam = [cx, cy, cz];
+  const W = canvas.width, H = canvas.height;
+  const P = perspective(scene.fov, W / H, 0.5, 140);
+  const V = lookAt([cx, cy, cz], target, [0, 1, 0]);
+  scene.viewProj = mul(P, V);
+  scene.invViewProj = invert(scene.viewProj);
+}
+
+/* ---------------- render ---------------- */
+function drawCaustics() {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, cauFbo);
+  gl.viewport(0, 0, CAU_TEX, CAU_TEX);
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
+  gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  gl.useProgram(P_CAU.p);
+  const U = P_CAU.U;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, simTex[cur]);
+  gl.uniform1i(U.uState, 0);
+  gl.uniform1f(U.uCM, CAU_N);
+  gl.uniform1f(U.uHalf, HALF);
+  gl.uniform1f(U.uFloorY, FLOOR_Y);
+  gl.uniform3f(U.uLight, scene.sun[0], scene.sun[1], scene.sun[2]);
+  gl.uniform1f(U.uClamp, HALF);
+  gl.bindVertexArray(vaoGrid);
+  const count = (CAU_N - 1) * (CAU_N - 1) * 6;
+  const iors = [1.333 - 0.034, 1.333, 1.333 + 0.040];   // R, G, B 色散
+  for (let ch = 0; ch < 3; ch++) {
+    gl.colorMask(ch === 0, ch === 1, ch === 2, false);
+    gl.uniform1f(U.uIor, iors[ch]);
+    gl.drawArrays(gl.TRIANGLES, 0, count);
+  }
+  gl.colorMask(true, true, true, true);
+  gl.disable(gl.BLEND);
+}
+
+function drawScene() {
+  const W = canvas.width, H = canvas.height;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, W, H);
+  gl.clearColor(0.55, 0.50, 0.51, 1); gl.clearDepth(1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  // 背景
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(P_BG.p);
+  gl.bindVertexArray(vaoGrid);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // 实体
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true);
+  gl.disable(gl.CULL_FACE);
+  gl.useProgram(P_SOLID.p);
+  const U = P_SOLID.U;
+  gl.uniformMatrix4fv(U.uViewProj, false, scene.viewProj);
+  gl.uniform3f(U.uCam, scene.cam[0], scene.cam[1], scene.cam[2]);
+  gl.uniform3f(U.uLight, scene.sun[0], scene.sun[1], scene.sun[2]);
+  gl.uniform1f(U.uFloorY, FLOOR_Y); gl.uniform1f(U.uSideY, SIDE_Y); gl.uniform1f(U.uTopY, TOP_Y); gl.uniform1f(U.uWaterY, WATER_Y);
+  const ident = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  gl.uniformMatrix4fv(U.uModel, false, ident);
+  for (const b of solidBatches) {
+    gl.uniform1f(U.uKind, b.kind);
+    gl.bindVertexArray(b.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, b.count);
+  }
+  gl.uniform1f(U.uKind, 3);
+  const model = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, sphereState.x, sphereState.y, sphereState.z, 1]);
+  gl.uniformMatrix4fv(U.uModel, false, model);
+  gl.bindVertexArray(spVao);
+  gl.drawElements(gl.TRIANGLES, sphere.idx.length, gl.UNSIGNED_SHORT, 0);
+
+  // 水面
+  gl.disable(gl.CULL_FACE);
+  gl.useProgram(P_WATER.p);
+  const WU = P_WATER.U;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, simTex[cur]); gl.uniform1i(WU.uState, 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, cauTex); gl.uniform1i(WU.uCaustic, 1);
+  gl.uniformMatrix4fv(WU.uViewProj, false, scene.viewProj);
+  gl.uniform1f(WU.uMeshN, MESH_N);
+  gl.uniform1f(WU.uHalf, HALF);
+  gl.uniform1f(WU.uRimY, TOP_Y);
+  gl.uniform1f(WU.uSimN, SIM_N);
+  gl.uniform3f(WU.uCam, scene.cam[0], scene.cam[1], scene.cam[2]);
+  gl.uniform3f(WU.uLight, scene.sun[0], scene.sun[1], scene.sun[2]);
+  gl.uniform3fv(WU.uSun, sunCol);
+  gl.uniform1f(WU.uFloorY, FLOOR_Y);
+  gl.uniform1f(WU.uTime, simTime);
+  gl.uniform1f(WU.uCausGain, TUNE.causGain);
+  gl.uniform1f(WU.uAbsorb, TUNE.absorb);
+  gl.uniform1f(WU.uBump, TUNE.bump);
+  gl.uniform1f(WU.uSpecK, TUNE.specK);
+  gl.uniform4f(WU.uSphere, sphereState.x, sphereState.y, sphereState.z, SPHERE_R);
+  gl.bindVertexArray(vaoGrid);
+  gl.drawArrays(gl.TRIANGLES, 0, (MESH_N - 1) * (MESH_N - 1) * 6);
+  gl.bindVertexArray(null);
+}
+
+/* ---------------- 演示脚本（对齐参考视频 25s 的节奏） ---------------- */
+const DEMO_LEN = 26.0;
+let demoOn = false, demoTime = 0;
+const demoEvents = [];
+const demoStrokes = [];
+let rngState = 12345;
+function rnd() { rngState = (rngState * 1664525 + 1013904223) >>> 0; return rngState / 4294967296; }
+const E = (t, fn) => demoEvents.push({t, fn, done: false});
+const stamp = (x, z, sig, amp) => addImpulse(x, z, sig, amp);
+
+// 0–2.5s 平静，球轻晃
+// 2.5s 第一下点击 → 圆环扩散
+E(2.4, () => stamp(4.6, 1.6, 0.50, 1.55));
+E(3.9, () => stamp(-1.0, -3.6, 0.48, 1.30));
+// 4.5–7s 连续点击 → 涟漪交织
+E(4.9, () => stamp(6.8, -2.2, 0.44, 1.20));
+E(5.6, () => stamp(1.2, 3.2, 0.50, 1.40));
+E(6.4, () => stamp(-4.2, 2.6, 0.46, 1.15));
+// 7s 球被压一下 → 球周围出同心环
+E(7.2, () => { sphereState.vy = -3.2; });
+E(8.2, () => stamp(4.0, -5.4, 0.46, 1.35));
+// 9–12s 划水线（拖动）
+E(9.4, () => { demoStrokes.push({t0: demoTime, t1: demoTime + 0.9, a: [8.2, 6.4], b: [-4.4, 7.2], amp: 0.10, sigma: 0.40}); });
+E(10.8, () => { demoStrokes.push({t0: demoTime, t1: demoTime + 1.1, a: [3.2, -8.2], b: [7.6, -1.0], amp: 0.075, sigma: 0.42}); });
+E(12.2, () => stamp(-1.6, 0.8, 0.62, 2.0));
+// 13–17s 密集小波源 → 焦散织成网（参考视频里的"沸腾"段）
+for (let i = 0; i < 48; i++) E(12.6 + i * 0.08, () => stamp(-8.5 + rnd() * 17, -8.5 + rnd() * 17, 0.16 + rnd() * 0.12, 0.45 + rnd() * 0.5));
+E(14.6, () => { sphereState.vy = -4.6; });
+E(15.8, () => { sphereState.vy = 3.0; });
+E(16.0, () => { sphereState.vy = 2.6; });
+// 17.5s 再大一下，然后慢慢平复
+E(17.6, () => stamp(2.0, 0.0, 0.62, 2.1));
+E(19.2, () => stamp(-3.0, -4.5, 0.46, 1.25));
+E(21.0, () => stamp(5.0, 4.0, 0.50, 1.35));
+E(23.5, () => stamp(0.5, -1.0, 0.44, 0.9));
+function resetDemo() { demoTime = 0; demoOn = true; for (const e of demoEvents) e.done = false; demoStrokes.length = 0; rngState = 12345; }
+function demoStep(dt) {
+  if (!demoOn) return;
+  demoTime += dt;
+  for (const e of demoEvents) if (!e.done && demoTime >= e.t) { e.done = true; e.fn(); }
+  for (const s of demoStrokes) {
+    if (demoTime >= s.t0 && demoTime <= s.t1) {
+      const u = (demoTime - s.t0) / (s.t1 - s.t0);
+      addImpulse(s.a[0] + (s.b[0]-s.a[0])*u, s.a[1] + (s.b[1]-s.a[1])*u, s.sigma, s.amp);
+    }
+  }
+  if (demoTime > DEMO_LEN) demoOn = false;
+}
+
+/* ---------------- frame ---------------- */
+let fpsAcc = 0, fpsN = 0, fpsShown = 0, lastMs = 0;
+const fpsEl = document.getElementById('fps');
+function stepFrame(dt) {
+  demoStep(dt);
+  simStep();
+  ringH = reduceHeight();
+  sphereStep(dt, ringH);
+  simTime += dt;
+  updateCamera();
+  drawCaustics();
+  drawScene();
+}
+
+/* ---------------- resize ---------------- */
+const FIXED_W = parseInt(QS.get('w') || '0', 10), FIXED_H = parseInt(QS.get('h') || '0', 10);
+function resize() {
+  const w = FIXED_W || window.innerWidth, h = FIXED_H || window.innerHeight;
+  const dpr = FIXED_W ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
+  const cw = Math.round(w * dpr), ch = Math.round(h * dpr);
+  if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+  canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ---------------- pointer ---------------- */
+function screenToWater(clientX, clientY) {
+  const r = canvas.getBoundingClientRect();
+  const nx = (clientX - r.left) / r.width * 2 - 1;
+  const ny = (clientY - r.top) / r.height * 2 - 1;
+  const inv = scene.invViewProj;
+  const un = (x, y, z) => {
+    const vx = inv[0]*x + inv[4]*y + inv[8]*z + inv[12];
+    const vy = inv[1]*x + inv[5]*y + inv[9]*z + inv[13];
+    const vz = inv[2]*x + inv[6]*y + inv[10]*z + inv[14];
+    const vw = inv[3]*x + inv[7]*y + inv[11]*z + inv[15];
+    return [vx/vw, vy/vw, vz/vw];
+  };
+  const a = un(nx, ny, -1), b = un(nx, ny, 1);
+  if (Math.abs(b[1] - a[1]) < 1e-6) return null;
+  const t = (0 - a[1]) / (b[1] - a[1]);
+  if (t < 0) return null;
+  return [a[0] + (b[0]-a[0])*t, a[2] + (b[2]-a[2])*t];
+}
+let drag = null, orbit = null;
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  if (e.button === 2 || e.button === 1) { orbit = {x: e.clientX, y: e.clientY, yaw: scene.yaw, pitch: scene.pitch}; return; }
+  const p = screenToWater(e.clientX, e.clientY);
+  if (p) { drag = {x: p[0], z: p[1], px: p[0], pz: p[1]}; addImpulse(p[0], p[1], 0.46, 1.2); }
+});
+canvas.addEventListener('pointermove', e => {
+  if (orbit) {
+    scene.yaw = orbit.yaw - (e.clientX - orbit.x) * 0.005;
+    scene.pitch = Math.min(1.45, Math.max(0.12, orbit.pitch + (e.clientY - orbit.y) * 0.004));
+    return;
+  }
+  if (!drag) return;
+  const p = screenToWater(e.clientX, e.clientY);
+  if (p) { drag.x = p[0]; drag.z = p[1]; }
+});
+const release = () => { drag = null; orbit = null; };
+canvas.addEventListener('pointerup', release);
+canvas.addEventListener('pointercancel', release);
+canvas.addEventListener('wheel', e => { e.preventDefault(); scene.dist = Math.min(48, Math.max(7, scene.dist * Math.exp(e.deltaY * 0.001))); }, {passive: false});
+function applyDrag() {
+  if (!drag) return;
+  const dx = drag.x - drag.px, dz = drag.z - drag.pz;
+  const sp = Math.hypot(dx, dz);
+  if (sp > 0.015) {
+    addImpulse(drag.x, drag.z, 0.38, Math.min(0.12, sp * 0.09));
+    drag.px = drag.x; drag.pz = drag.z;
+  }
+}
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); sphereState.vy = -3.6; }
+  if (e.code === 'KeyR') reset();
+});
+function reset() {
+  clearSim();
+  sphereState.x = -5.4; sphereState.z = 0.6; sphereState.y = 0.45; sphereState.vy = 0;
+  demoOn = false; demoTime = 0;
+}
+document.getElementById('btnDemo').addEventListener('click', () => { reset(); resetDemo(); });
+document.getElementById('btnReset').addEventListener('click', () => reset());
+
+/* ---------------- main loop ---------------- */
+let last = 0, acc = 0;
+function raf(now) {
+  requestAnimationFrame(raf);
+  if (!last) last = now;
+  let dt = (now - last) / 1000; last = now;
+  if (dt > 0.1) dt = 0.1;
+  acc += dt;
+  let n = 0;
+  while (acc >= DT_FRAME && n < 2) {
+    applyDrag();
+    stepFrame(DT_FRAME);
+    acc -= DT_FRAME; n++;
+  }
+  if (acc > DT_FRAME) acc = DT_FRAME;   // 掉帧时丢掉积压，避免越追越慢
+  if (n) {
+    fpsAcc += dt; fpsN++;
+    if (fpsAcc > 0.5) {
+      fpsShown = Math.round(fpsN / fpsAcc);
+      fpsEl.textContent = fpsShown + ' fps · 波动方程 ' + SIM_N + '² × ' + SUB + ' 子步 · 焦散 ' + CAU_N + '² 光线';
+      window.__fps = fpsShown;
+      fpsAcc = 0; fpsN = 0;
+    }
+  }
+}
+
+/* ---------------- capture API ---------------- */
+window.__water = {
+  ready: false,
+  time: 0,
+  reset() { reset(); sphereState.x = -5.4; sphereState.z = 0.6; sphereState.y = 0.45; sphereState.vy = 0; },
+  splash(x, z, sigma, amp) { addImpulse(x, z, sigma, amp); },
+  demo() { reset(); resetDemo(); },
+  advance(n = 1) { for (let i = 0; i < n; i++) { stepFrame(DT_FRAME); this.time += DT_FRAME; } gl.finish(); },
+  benchGPU(frames = 60) {
+    const px = new Uint8Array(4);
+    const sync = () => { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); };
+    const parts = {sim: 0, reduce: 0, caustic: 0, scene: 0};
+    for (let i = 0; i < frames; i++) {
+      let t0 = performance.now(); simStep(); sync(); parts.sim += performance.now() - t0;
+      t0 = performance.now(); ringH = reduceHeight(); sphereStep(DT_FRAME, ringH); sync(); parts.reduce += performance.now() - t0;
+      t0 = performance.now(); updateCamera(); drawCaustics(); sync(); parts.caustic += performance.now() - t0;
+      t0 = performance.now(); drawScene(); sync(); parts.scene += performance.now() - t0;
+    }
+    const o = {}; for (const k in parts) o[k] = +(parts[k] / frames).toFixed(2);
+    o.total = +(Object.values(o).reduce((a, b) => a + b, 0)).toFixed(2);
+    o.fps = Math.round(1000 / o.total);
+    return o;
+  },
+  bench(frames = 120) {
+    const t0 = performance.now();
+    for (let i = 0; i < frames; i++) stepFrame(DT_FRAME);
+    gl.finish();
+    const ms = (performance.now() - t0) / frames;
+    return {msPerFrame: +ms.toFixed(3), fps: +(1000 / ms).toFixed(1), readbackOk};
+  },
+  state() { return {time: +simTime.toFixed(3), sphere: {...sphereState}, demoTime: +demoTime.toFixed(3), ringH: +ringH.toFixed(4), readbackOk}; },
+  debugBlit(mode) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+    gl.useProgram(P_DBG.p);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, mode === 0 ? cauTex : simTex[cur]);
+    gl.uniform1i(P_DBG.U.uTex, 0); gl.uniform1i(P_DBG.U.uMode, mode);
+    gl.bindVertexArray(vaoGrid);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.finish();
+  },
+  causticStats() {
+    const buf = new Float32Array(CAU_TEX * CAU_TEX * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, cauFbo);
+    gl.readPixels(0, 0, CAU_TEX, CAU_TEX, gl.RGBA, gl.FLOAT, buf);
+    let mx = [-1e9,-1e9,-1e9], mn = [1e9,1e9,1e9], sum=[0,0,0], zeros=0;
+    const n = CAU_TEX * CAU_TEX;
+    for (let i = 0; i < buf.length; i += 4) {
+      for (let c = 0; c < 3; c++) { const v = buf[i+c]; mx[c]=Math.max(mx[c],v); mn[c]=Math.min(mn[c],v); sum[c]+=v; }
+      if (buf[i] + buf[i+1] + buf[i+2] < 1e-4) zeros++;
+    }
+    return {mx, mn, mean: sum.map(v => +(v/n).toFixed(4)), zeroFrac: +(zeros/n).toFixed(3), err: gl.getError()};
+  },
+  slopeStats() {
+    const buf = new Float32Array(SIM_N * SIM_N * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, simFbo[cur]);
+    gl.readPixels(0, 0, SIM_N, SIM_N, gl.RGBA, gl.FLOAT, buf);
+    const N = SIM_N, dx = 2 * HALF / N;
+    let s2 = 0, cnt = 0, mx = 0, band = [0,0,0,0,0];
+    for (let j = 1; j < N - 1; j++) for (let i = 1; i < N - 1; i++) {
+      const gx = (buf[(j*N + i + 1)*4] - buf[(j*N + i - 1)*4]) / (2*dx);
+      const gz = (buf[((j+1)*N + i)*4] - buf[((j-1)*N + i)*4]) / (2*dx);
+      const g = Math.hypot(gx, gz);
+      s2 += g*g; cnt++; mx = Math.max(mx, g);
+      band[g < 0.02 ? 0 : g < 0.05 ? 1 : g < 0.1 ? 2 : g < 0.2 ? 3 : 4]++;
+    }
+    return {slopeRms: +Math.sqrt(s2/cnt).toFixed(4), slopeMax: +mx.toFixed(3), hist: band.map(v=>+(v/cnt).toFixed(3))};
+  },
+  waveStats() {
+    const buf = new Float32Array(SIM_N * SIM_N * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, simFbo[cur]);
+    gl.readPixels(0, 0, SIM_N, SIM_N, gl.RGBA, gl.FLOAT, buf);
+    let mn = 1e9, mx = -1e9, s1 = 0, s2 = 0, vmax = 0;
+    for (let i = 0; i < buf.length; i += 4) { const h = buf[i]; mn = Math.min(mn, h); mx = Math.max(mx, h); s1 += h; s2 += h*h; vmax = Math.max(vmax, Math.abs(buf[i+1])); }
+    const n = buf.length / 4;
+    return {min: +mn.toFixed(4), max: +mx.toFixed(4), mean: +(s1/n).toFixed(4), rms: +Math.sqrt(s2/n).toFixed(4), vmax: +vmax.toFixed(4)};
+  },
+  cam(yaw, pitch, dist, tx, ty, tz) { scene.yaw = yaw; scene.pitch = pitch; scene.dist = dist; if (tx !== undefined) scene.target = [tx, ty, tz]; },
+};
+
+clearSim();
+updateCamera();
+gl.finish();
+window.__water.ready = true;
+
+if (!CAPTURE) requestAnimationFrame(raf);
+else { stepFrame(0); gl.finish(); }
+</script>
+</body>
+</html>

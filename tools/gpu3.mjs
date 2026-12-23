@@ -1,0 +1,13 @@
+import { chromium } from '/opt/orange/tools/node_modules/playwright/index.mjs';
+import { pathToFileURL } from 'node:url';
+const PAGE = pathToFileURL(new URL('../index.html', import.meta.url).pathname).href;
+const w = +(process.argv[2] || 1280), h = +(process.argv[3] || 720);
+const extra = process.argv[4] || '';
+const browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--use-angle=metal','--ignore-gpu-blocklist'] });
+const page = await browser.newPage({ viewport: { width: w, height: h }, deviceScaleFactor: 1 });
+page.on('pageerror', e => console.log('[pageerror]', e));
+await page.goto(`${PAGE}?capture=1&w=${w}&h=${h}${extra}`);
+await page.waitForFunction(() => window.__water && window.__water.ready);
+await page.evaluate(() => window.__water.reset());
+for (const se of [1, 4]) console.log(w + 'x' + h, extra, 'syncEvery', se, JSON.stringify(await page.evaluate((se) => window.__water.benchTotal(40, se), se)));
+await browser.close();

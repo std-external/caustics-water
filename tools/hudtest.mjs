@@ -1,0 +1,15 @@
+import { chromium } from '/opt/orange/tools/node_modules/playwright/index.mjs';
+import { pathToFileURL } from 'node:url';
+const PAGE = pathToFileURL(new URL('../index.html', import.meta.url).pathname).href;
+const browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--use-angle=metal','--ignore-gpu-blocklist'] });
+const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 2 });
+page.on('pageerror', e => console.log('[pageerror]', e));
+await page.goto(PAGE);
+await page.waitForFunction(() => window.__water && window.__water.ready, null, {timeout: 20000});
+await page.waitForTimeout(1500);
+await page.click('#btnDemo');
+await page.waitForTimeout(4500);
+console.log('canvas px:', await page.evaluate(() => [document.getElementById('c').width, document.getElementById('c').height]));
+console.log('qual:', await page.textContent('#btnQual'), '|', await page.textContent('#fps'));
+await page.screenshot({ path: '/var/cache/orange-tmp/task516/live_final.png' });
+await browser.close();

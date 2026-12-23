@@ -19,8 +19,8 @@
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="hud"><b>焦散 + 波动方程 · WebGL2 实时</b><br><span class="dim">在水面拖动/点击 泼水与划水 &nbsp;·&nbsp; 空格 砸球 &nbsp;·&nbsp; 右键拖动 转视角 &nbsp;·&nbsp; 滚轮 缩放 &nbsp;·&nbsp; R 重置</span></div>
-<div id="bar"><button id="btnDemo">演示</button><button id="btnReset">重置</button></div>
+<div id="hud"><b>焦散 + 波动方程 · WebGL2 实时</b><br><span class="dim">在水面拖动/点击 泼水与划水 &nbsp;·&nbsp; 空格 砸球 &nbsp;·&nbsp; 右键拖动 转视角 &nbsp;·&nbsp; 滚轮 缩放 &nbsp;·&nbsp; R 重置 &nbsp;·&nbsp; 画质可点按钮切</span></div>
+<div id="bar"><button id="btnDemo">演示</button><button id="btnReset">重置</button><button id="btnQual">画质·自动</button></div>
 <div id="fps"></div>
 <script>
 'use strict';
@@ -42,24 +42,61 @@ const gl = canvas.getContext('webgl2', {alpha:false, antialias:false, depth:true
 if (!gl) { document.body.innerHTML = '<p style="color:#fff;padding:2em">需要支持 WebGL2 的浏览器</p>'; throw new Error('no webgl2'); }
 gl.getExtension('EXT_color_buffer_float');
 gl.getExtension('EXT_color_buffer_half_float');
+// 看看是不是软件光栅（QQ/微信内置浏览器、远程桌面或禁用了 GPU 的浏览器会落到 SwiftShader，帧率极低）
+const RENDERER = (() => {
+  try { const e = gl.getExtension('WEBGL_debug_renderer_info'); return e ? String(gl.getParameter(e.UNMASKED_RENDERER_WEBGL)) : String(gl.getParameter(gl.RENDERER)); }
+  catch (err) { return ''; }
+})();
+const SOFTWARE_GL = /swiftshader|llvmpipe|software|basic render/i.test(RENDERER);
+function shortRenderer() {
+  const m = RENDERER.match(/ANGLE \(([^,]+), ([^,)]+)/);
+  return m ? m[1] + ' · ' + m[2] : (RENDERER.slice(0, 30) || 'unknown');
+}
 
 /* ---------------- constants ---------------- */
 const HALF = 10.0;            // 水面 [-HALF, HALF]²   (20×20)
-const SIM_N = 768;            // 波动方程网格
 const CAU_TEX = 2048;         // 焦散纹理
-const CAU_N = 1024;           // 焦散投射网格（每边格数）
-const MESH_N = 448;           // 水面渲染网格
 const FLOOR_Y = -1.70;
 const WATER_Y = 0.0;          // 水面静止高度
 const SIDE_Y = -1.9;          // 箱体外壁底端（水体底之外）
 const TOP_Y = 1.05;           // 箱壁高过水面 → 四壁内面可见
 const WALL_T = 0.07;          // 箱壁厚度（顶面很窄）
-const SUB = 6;                // 每帧子步
-const C2 = QS.has('c2') ? parseFloat(QS.get('c2')) : 0.70;              // (c·dt/dx)²   稳定上限 ≈ 0.85
-const DAMP_G = QS.has('damp') ? +QS.get('damp') : 0.115;          // 速度阻尼 /s
+const C2 = 0.70;              // (c·dt/dx)²   稳定上限 ≈ 0.85
+const DAMP_G = 0.115;         // 速度阻尼 /s
 const DT_FRAME = 1/60;
-const DT_SUB = DT_FRAME / SUB;
-const SIM_TEXEL = 1 / SIM_N;
+
+/* ---------------- 画质档位（自动选档） ----------------
+   每一档都保持「每个子步走同样的格子数」（√C2 格/子步）→ 波速一致，只是网格/子步等比缩放。
+   768²×6 = 极高；512²×4 = 高；384²×3 = 中；256²×2 = 低。            */
+const TIERS = [
+  {name:'低',   simN:256, sub:2, cauN:256,  meshN:128, rs:0.65},
+  {name:'中',   simN:384, sub:3, cauN:384,  meshN:192, rs:0.80},
+  {name:'高',   simN:512, sub:4, cauN:512,  meshN:256, rs:0.90},
+  {name:'极高', simN:768, sub:6, cauN:1024, meshN:448, rs:1.00},
+];
+const Q = { tier: TIERS.length - 1, auto: true, simN: 0, sub: 0, cauN: 0, meshN: 0, rs: 1 };
+function pickTier(i) {
+  Q.tier = i;
+  const t = TIERS[i];
+  Q.simN = t.simN; Q.sub = t.sub; Q.cauN = t.cauN; Q.meshN = t.meshN; Q.rs = t.rs;
+}
+pickTier(TIERS.length - 1);
+{
+  // 调试用：?tier=0..3 强制档位；?q=auto 回到自动
+  const names = TIERS.map(t => t.name);
+  const force = QS.get('tier');
+  if (force !== null) { pickTier(Math.max(0, Math.min(TIERS.length - 1, +force))); Q.auto = false; }
+  else if (QS.get('q') !== null && QS.get('q') !== 'auto') {
+    const i = names.indexOf(QS.get('q'));
+    if (i >= 0) { pickTier(i); Q.auto = false; }
+  }
+  // 调试覆盖单个参数（性能剖析用）
+  if (QS.has('mesh')) Q.meshN = +QS.get('mesh');
+  if (QS.has('cau')) Q.cauN = +QS.get('cau');
+  if (QS.has('rs')) Q.rs = +QS.get('rs');
+}
+let SIM_N = Q.simN, CAU_N = Q.cauN, MESH_N = Q.meshN, SUB = Q.sub;
+let DT_SUB = DT_FRAME / SUB, SIM_TEXEL = 1 / SIM_N;
 
 /* ---------------- GL helpers ---------------- */
 function compile(type, src) {
@@ -133,7 +170,7 @@ void main(){
 const VS_CAUSTIC = `#version 300 es
 precision highp float;
 uniform sampler2D uState;
-uniform float uCM, uHalf, uFloorY, uIor, uClamp;
+uniform float uCM, uHalf, uFloorY, uIor, uClamp, uSimN;
 uniform vec3  uLight;
 void main(){
   int id = gl_VertexID;
@@ -150,7 +187,7 @@ void main(){
   ivec2 g = ij + o;
   vec2 uv = vec2(g) / float(cm);
   vec2 w = (uv*2.0 - 1.0) * uHalf;
-  float st = 2.0 / float(cm);
+  float st = 0.00208;   // 固定世界尺度（≈1.6 个 768² 格）→ 各档位焦散观感一致
   float h  = texture(uState, uv).x;
   float hl = texture(uState, uv - vec2(st, 0.0)).x;
   float hr = texture(uState, uv + vec2(st, 0.0)).x;
@@ -410,15 +447,17 @@ uniform sampler2D uState;
 uniform float uSimN;
 out vec4 o;
 void main(){
-  // 每个 texel 平均 12x12 个仿真格
-  ivec2 base = ivec2(gl_FragCoord.xy) * 12;
+  // 每个 texel 平均 k×k 个仿真格（k = simN/64）
+  int k = int(uSimN) / 64;
+  ivec2 base = ivec2(gl_FragCoord.xy) * k;
   float s = 0.0, vmax = 0.0;
-  for (int j = 0; j < 12; j++) for (int i = 0; i < 12; i++) {
+  for (int j = 0; j < k; j++) for (int i = 0; i < k; i++) {
     vec2 uv = (vec2(base + ivec2(i, j)) + 0.5) / uSimN;
     vec2 t = texture(uState, uv).xy;
     s += t.x; vmax = max(vmax, abs(t.y));
   }
-  o = vec4(s / 144.0, vmax, 0.0, 1.0);
+  float kf = float(k * k);
+  o = vec4(s / kf, vmax, 0.0, 1.0);
 }`;
 
 const FS_H1 = `#version 300 es
@@ -444,11 +483,17 @@ const P_SOLID = program(VS_SOLID, FS_SOLID);
 const P_BG = program(VS_FULL, FS_BG);
 
 /* ---------------- render targets ---------------- */
-const simTex = [], simFbo = [];
-for (let i = 0; i < 2; i++) {
-  const t = tex2d(SIM_N, SIM_N, gl.RGBA32F, gl.RGBA, gl.FLOAT, gl.NEAREST);
-  simTex.push(t); simFbo.push(fboFor(t));
+let simTex = [], simFbo = [];
+function makeSimTextures() {
+  for (const t of simTex) gl.deleteTexture(t);
+  for (const f of simFbo) gl.deleteFramebuffer(f);
+  simTex = []; simFbo = [];
+  for (let i = 0; i < 2; i++) {
+    const t = tex2d(SIM_N, SIM_N, gl.RGBA32F, gl.RGBA, gl.FLOAT, gl.NEAREST);
+    simTex.push(t); simFbo.push(fboFor(t));
+  }
 }
+makeSimTextures();
 const cauTex = tex2d(CAU_TEX, CAU_TEX, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.LINEAR);
 const cauFbo = fboFor(cauTex);
 const H64 = 64;
@@ -754,14 +799,15 @@ function drawCaustics() {
   const U = P_CAU.U;
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, simTex[cur]);
   gl.uniform1i(U.uState, 0);
-  gl.uniform1f(U.uCM, CAU_N);
   gl.uniform1f(U.uHalf, HALF);
   gl.uniform1f(U.uFloorY, FLOOR_Y);
   gl.uniform3f(U.uLight, scene.sun[0], scene.sun[1], scene.sun[2]);
   gl.uniform1f(U.uClamp, HALF);
+  gl.uniform1f(U.uSimN, SIM_N);
   gl.bindVertexArray(vaoGrid);
-  const count = (CAU_N - 1) * (CAU_N - 1) * 6;
   const iors = [1.333 - 0.034, 1.333, 1.333 + 0.040];   // R, G, B 色散
+  gl.uniform1f(U.uCM, CAU_N);
+  const count = (CAU_N - 1) * (CAU_N - 1) * 6;
   for (let ch = 0; ch < 3; ch++) {
     gl.colorMask(ch === 0, ch === 1, ch === 2, false);
     gl.uniform1f(U.uIor, iors[ch]);
@@ -899,8 +945,13 @@ function stepFrame(dt) {
 const FIXED_W = parseInt(QS.get('w') || '0', 10), FIXED_H = parseInt(QS.get('h') || '0', 10);
 function resize() {
   const w = FIXED_W || window.innerWidth, h = FIXED_H || window.innerHeight;
-  const dpr = FIXED_W ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
-  const cw = Math.round(w * dpr), ch = Math.round(h * dpr);
+  let dpr = FIXED_W ? 1 : Math.min(window.devicePixelRatio || 1, 1.5) * Q.rs;
+  // 像素封顶：4K 屏/高 DPR 下拉低分辨率上限（水面是高频着色的，片元数才是大头）
+  if (!FIXED_W) {
+    const maxPix = 2200 * 1300;
+    if (w * h * dpr * dpr > maxPix) dpr = Math.sqrt(maxPix / (w * h));
+  }
+  const cw = Math.max(64, Math.round(w * dpr)), ch = Math.max(64, Math.round(h * dpr));
   if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
   canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
 }
@@ -969,8 +1020,57 @@ function reset() {
 document.getElementById('btnDemo').addEventListener('click', () => { reset(); resetDemo(); });
 document.getElementById('btnReset').addEventListener('click', () => reset());
 
+/* ---------------- 画质档位管理（自动选档 + 掉帧降档） ---------------- */
+const qualBtn = document.getElementById('btnQual');
+function updateQualLabel() {
+  if (qualBtn) qualBtn.textContent = '画质·' + TIERS[Q.tier].name + (Q.auto ? '·自动' : '');
+}
+function applyTier(i) {
+  slowAcc = 0; slowFrames = 0; slowStreak = 0;
+  Q.tier = i;
+  const t = TIERS[i];
+  Q.simN = t.simN; Q.sub = t.sub; Q.cauN = t.cauN; Q.meshN = t.meshN; Q.rs = t.rs;
+  SIM_N = Q.simN; CAU_N = Q.cauN; MESH_N = Q.meshN; SUB = Q.sub;
+  DT_SUB = DT_FRAME / SUB; SIM_TEXEL = 1 / SIM_N;
+  makeSimTextures();
+  clearSim();
+  resize();
+  updateQualLabel();
+}
+const gpuPx = new Uint8Array(4);
+function gpuSync() {
+  // 对默认帧缓冲 readPixels 1px → 等整条依赖链（sim→caustic→scene）做完，得到真实单帧耗时
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, gpuPx);
+}
+function probeMs(frames = 6) {
+  for (let i = 0; i < 4; i++) { stepFrame(DT_FRAME); gpuSync(); }   // 预热：先把 shader/管线探热
+  const t0 = performance.now();
+  for (let i = 0; i < frames; i++) { stepFrame(DT_FRAME); gpuSync(); }
+  return (performance.now() - t0) / frames;
+}
+const PROBE_BUDGET_MS = QS.has('probe') ? +QS.get('probe') : 7.0;   // 单帧 GPU 耗时 ≤ 7ms → 留足 60fps 余量
+function autoPickTier() {
+  Q.auto = true;
+  let chosen = 0;
+  for (let i = TIERS.length - 1; i >= 0; i--) {
+    applyTier(i);
+    chosen = i;
+    if (probeMs(6) <= PROBE_BUDGET_MS) break;
+  }
+  if (Q.tier !== chosen) applyTier(chosen);
+  clearSim();
+  updateQualLabel();
+}
+if (qualBtn) qualBtn.addEventListener('click', () => {
+  if (Q.auto) { Q.auto = false; applyTier(TIERS.length - 1); }
+  else if (Q.tier > 0) { Q.auto = false; applyTier(Q.tier - 1); }
+  else { autoPickTier(); }
+});
+
 /* ---------------- main loop ---------------- */
-let last = 0, acc = 0;
+let last = 0, acc = 0, slowAcc = 0, slowFrames = 0, slowStreak = 0, frameNo = 0;
+const FRAME_BUDGET_MS = QS.has('budget') ? +QS.get('budget') : 11.0;   // 单帧 GPU+提交 超过这个数就算"带不动 60fps"
 function raf(now) {
   requestAnimationFrame(raf);
   if (!last) last = now;
@@ -978,9 +1078,19 @@ function raf(now) {
   if (dt > 0.1) dt = 0.1;
   acc += dt;
   let n = 0;
-  while (acc >= DT_FRAME && n < 2) {
+  // 低档位便宜：掉帧时多补几步，让水在慢机器上也按真实时间走（不让它变"粘"）
+  const maxSteps = Q.tier <= 1 ? 4 : 2;
+  while (acc >= DT_FRAME && n < maxSteps) {
     applyDrag();
+    // 自动档监测：每 15 帧做一次 GPU 同步取真实单帧耗时（只测1帧，不影响流畅度）
+    const measure = Q.auto && (frameNo % 8 === 0);
+    const t0 = performance.now();
     stepFrame(DT_FRAME);
+    if (measure) {
+      gpuSync();
+      slowAcc += performance.now() - t0; slowFrames++;
+    }
+    frameNo++;
     acc -= DT_FRAME; n++;
   }
   if (acc > DT_FRAME) acc = DT_FRAME;   // 掉帧时丢掉积压，避免越追越慢
@@ -988,9 +1098,16 @@ function raf(now) {
     fpsAcc += dt; fpsN++;
     if (fpsAcc > 0.5) {
       fpsShown = Math.round(fpsN / fpsAcc);
-      fpsEl.textContent = fpsShown + ' fps · 波动方程 ' + SIM_N + '² × ' + SUB + ' 子步 · 焦散 ' + CAU_N + '² 光线';
+      fpsEl.textContent = fpsShown + ' fps · 波动方程 ' + SIM_N + '² × ' + SUB + ' 子步 · 焦散 ' + CAU_N + '² · 画质 ' + TIERS[Q.tier].name + (Q.auto ? '·自动' : '') + ' · ' + shortRenderer();
       window.__fps = fpsShown;
       fpsAcc = 0; fpsN = 0;
+    }
+    // 自动档：连续 4 次采样（≈1 秒）单帧成本都超预算 → 降一档（只降不升，避免来回抖）
+    if (Q.auto && Q.tier > 0 && slowFrames >= 3) {
+      const avg = slowAcc / slowFrames;
+      slowAcc = 0; slowFrames = 0;
+      if (avg > FRAME_BUDGET_MS) { if (++slowStreak >= 3) { slowStreak = 0; applyTier(Q.tier - 1); } }
+      else slowStreak = 0;
     }
   }
 }
@@ -1003,6 +1120,39 @@ window.__water = {
   splash(x, z, sigma, amp) { addImpulse(x, z, sigma, amp); },
   demo() { reset(); resetDemo(); },
   advance(n = 1) { for (let i = 0; i < n; i++) { stepFrame(DT_FRAME); this.time += DT_FRAME; } gl.finish(); },
+  benchGPU2(frames = 30) {   // 用 fence 等待 GPU 真正做完，测各阶段上限
+    const gpuSync = () => {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      const f = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      let guard = 0;
+      while (gl.clientWaitSync(f, 0, 0) === gl.TIMEOUT_EXPIRED && guard++ < 2e7) {}
+      gl.deleteSync(f);
+    };
+    gpuSync();
+    const parts = {sim: 0, reduce: 0, caustic: 0, scene: 0};
+    for (let i = 0; i < frames; i++) {
+      let t0 = performance.now(); simStep(); gpuSync(); parts.sim += performance.now() - t0;
+      t0 = performance.now(); ringH = reduceHeight(); sphereStep(DT_FRAME, ringH); gpuSync(); parts.reduce += performance.now() - t0;
+      t0 = performance.now(); updateCamera(); drawCaustics(); gpuSync(); parts.caustic += performance.now() - t0;
+      t0 = performance.now(); drawScene(); gpuSync(); parts.scene += performance.now() - t0;
+    }
+    const o = {}; for (const k in parts) o[k] = +(parts[k] / frames).toFixed(2);
+    o.total = +(Object.values(o).reduce((a, b) => a + b, 0)).toFixed(2);
+    o.fps = Math.round(1000 / o.total);
+    return o;
+  },
+  benchTotal(frames = 30, syncEvery = 1) {
+    // 每 syncEvery 帧对默认帧缓冲 readPixels 1px → 强制等整条依赖链（sim→caustic→scene）做完
+    const px = new Uint8Array(4);
+    const sync = () => { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); };
+    for (let i = 0; i < 5; i++) { stepFrame(DT_FRAME); sync(); }
+    const t0 = performance.now();
+    for (let i = 0; i < frames; i++) { stepFrame(DT_FRAME); if (i % syncEvery === syncEvery - 1) sync(); }
+    sync();
+    const ms = (performance.now() - t0) / frames;
+    return {msPerFrame: +ms.toFixed(2), fps: Math.round(1000 / ms)};
+  },
   benchGPU(frames = 60) {
     const px = new Uint8Array(4);
     const sync = () => { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); };
@@ -1079,11 +1229,18 @@ window.__water = {
 
 clearSim();
 updateCamera();
-gl.finish();
+updateQualLabel();
 window.__water.ready = true;
 
-if (!CAPTURE) requestAnimationFrame(raf);
-else { stepFrame(0); gl.finish(); }
+if (!CAPTURE) {
+  if (SOFTWARE_GL) {
+    // 软件渲染：直接给最低档，并在 HUD 里提示换浏览器
+    Q.auto = false; applyTier(0);
+    const hud = document.getElementById('hud');
+    if (hud) hud.insertAdjacentHTML('afterbegin', '<div style="color:#ffd98a;margin-bottom:4px">检测到软件渲染（内置浏览器/远程桌面），已切最低画质；用电脑版 Chrome / Edge 打开可满帧。</div>');
+  } else if (Q.auto) autoPickTier();   // 首次进来先试档：按真实单帧耗时选
+  requestAnimationFrame(raf);
+} else { stepFrame(0); gl.finish(); }
 </script>
 </body>
 </html>

@@ -1,0 +1,14 @@
+import { chromium } from '/opt/orange/tools/node_modules/playwright/index.mjs';
+import { pathToFileURL } from 'node:url';
+const PAGE = pathToFileURL(new URL('../index.html', import.meta.url).pathname).href;
+const browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--disable-gpu','--use-gl=swiftshader'] });
+const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
+page.on('pageerror', e => console.log('[pageerror]', String(e).slice(0, 300)));
+await page.goto(PAGE);
+await page.waitForFunction(() => window.__water && window.__water.ready, null, {timeout: 30000});
+await page.waitForTimeout(3000);
+console.log('qual:', await page.textContent('#btnQual'));
+console.log('fps:', await page.textContent('#fps'));
+console.log('hud:', (await page.textContent('#hud')).slice(0, 100));
+await page.screenshot({ path: '/var/cache/orange-tmp/task516/soft.png' });
+await browser.close();
